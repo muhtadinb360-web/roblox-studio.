@@ -1,0 +1,1442 @@
+--[[
+	HOTEL HOLLOW - a Doors-style horror game
+	SERVER SCRIPT  ->  put this in ServerScriptService as a *Script* named "GameManager"
+
+	What it does:
+	  * Builds a hotel of rooms on the fly (only a few rooms exist at a time)
+	  * Each room has a numbered door you open with E
+	  * Closets you can hide in
+	  * "Rush": lights flicker, then a monster tears through every room. Hide or die.
+	  * A scripted cutscene ("The Watcher") triggers when you open the door into room CUTSCENE_ROOM
+	  * Checkpoints (you respawn in the room you reached), an ending, and a full reset
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+
+-- sound IDs live in the SoundConfig ModuleScript (ReplicatedStorage); empty = built-in fallback
+local SoundCfg = {}
+do
+	local mod = ReplicatedStorage:FindFirstChild("SoundConfig")
+	if mod then
+		local ok, cfg = pcall(require, mod)
+		if ok and type(cfg) == "table" then
+			SoundCfg = cfg
+		end
+	end
+end
+local RunService = game:GetService("RunService")
+local Monsters = require(script.Parent:WaitForChild("Monsters")) -- ModuleScript next to this script
+
+------------------------------------------------------------------ CONFIG
+local CONFIG = {
+	TOTAL_ROOMS = 80, -- the last door (EXIT) ends the game
+	ROOM_W = 24,
+	ROOM_L = 32,
+	ROOM_H = 12,
+	DOOR_W = 6,
+	DOOR_H = 9,
+
+	-- Opening the door INTO one of these rooms plays the Watcher cutscene
+	CUTSCENE_ROOMS = { [8] = true, [22] = true, [36] = true, [50] = true, [65] = true, [76] = true },
+
+	-- Gaze chases: [room you open the door INTO] = how many rooms long the chase is (later ones are longer)
+	CHASES = { [14] = 5, [28] = 6, [42] = 6, [56] = 7, [68] = 7 },
+	CHASE_ROOM = 14, -- (set automatically when a chase starts)
+	CHASE_LEN = 5, -- (set automatically when a chase starts)
+	GAZE_SPEED_START = 14, -- studs/second (players walk at 16)
+	GAZE_SPEED_END = 21, -- it speeds up the longer the chase lasts
+
+	MONSTER_MIN_ROOM = 2, -- other monsters (Weeper, Screecher, Skitter, Mimic, Stalker) start here
+	MONSTER_CHANCE = 0.35, -- chance per door opened
+	MONSTER_COOLDOWN = 25, -- seconds between random monsters
+
+	-- the lobby hub with the elevators
+	HUB_CENTER = Vector3.new(0, 0, 300), -- far away from the hotel, which runs the other way along -Z
+	ELEVATOR_CAPACITIES = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, -- first five = left wall, last five = right wall
+	ELEVATOR_COUNTDOWN = 20, -- seconds after someone steps in
+	ELEVATOR_FULL_COUNTDOWN = 5, -- seconds once an elevator is full
+
+	RUSH_MIN_ROOM = 3,
+	RUSH_CHANCE = 0.4, -- chance per door opened
+	RUSH_COOLDOWN = 30, -- seconds between Rush events (shrinks as you go deeper)
+	DIFFICULTY_PER_ROOM = 0.02, -- every door makes ALL monsters this much faster (room 79 is about 2.6x)
+	RUSH_SPEED = 110, -- studs per second
+
+	CLOSET_CHANCE = 0.5,
+}
+
+------------------------------------------------------------------ SETUP
+-- remove the default template baseplate / spawn
+for _, v in ipairs(workspace:GetChildren()) do
+	if v.Name == "Baseplate" or v.Name == "MapPreview" or v:IsA("SpawnLocation") then
+		v:Destroy()
+	end
+end
+
+Players.RespawnTime = 4
+workspace:SetAttribute("TotalRooms", CONFIG.TOTAL_ROOMS)
+
+-- pitch-black atmosphere (the room lamps and player headlamp are the only light)
+Lighting.Ambient = Color3.new(0, 0, 0)
+Lighting.OutdoorAmbient = Color3.new(0, 0, 0)
+Lighting.Brightness = 0
+Lighting.ClockTime = 0
+Lighting.FogColor = Color3.new(0, 0, 0)
+Lighting.FogStart = 25
+Lighting.FogEnd = 140
+Lighting.EnvironmentDiffuseScale = 0
+Lighting.EnvironmentSpecularScale = 0
+
+local Remote = Instance.new("RemoteEvent")
+Remote.Name = "GameEvent"
+Remote.Parent = ReplicatedStorage
+
+local World = Instance.new("Folder")
+World.Name = "Rooms"
+World.Parent = workspace
+
+------------------------------------------------------------------ STATE
+local rooms = {} -- [index] = {model, door, prompt, lights, origin, opened}
+local checkpoint = {} -- [player] = room index to respawn in
+local currentRoom = 0
+local lightsOn = true
+local cutscenesDone = {} -- [room] = true once that cutscene has played
+local chasesDone = {} -- [room] = true once that Gaze chase has started
+local cutsceneActive = false
+local rushActive = false
+local lastRush = -math.huge
+local lastMonster = -math.huge
+local inGame = {} -- [player] = true while they are inside the hotel (not in the lobby hub)
+local gameRunning = false -- one run at a time per server
+local runId = 0 -- bumps on reset so old coroutines stop
+
+-- chase state (the Gaze)
+local chasePending = false -- reveal cutscene is playing
+local chaseActive = false -- you are being hunted
+local chaseStarted = false -- has the chase been triggered this run
+local chaseDone = false -- survived it
+local chaseModel = nil
+local chaseEyes = {}
+local startChaseLoop -- forward declarations
+local triggerChase
+
+local openDoor -- forward declaration
+
+------------------------------------------------------------------ HELPERS
+local function originOf(i)
+	return Vector3.new(0, 0, -i * CONFIG.ROOM_L)
+end
+
+local function part(parent, name, size, cf, color, material)
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Anchored = true
+	p.Size = size
+	p.CFrame = cf
+	p.Color = color or Color3.fromRGB(60, 45, 35)
+	p.Material = material or Enum.Material.Wood
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Parent = parent
+	return p
+end
+
+local function applyLamp(entry, on)
+	entry.light.Enabled = on
+	entry.lamp.Material = on and Enum.Material.Neon or Enum.Material.SmoothPlastic
+end
+
+local function setLights(on)
+	lightsOn = on
+	for _, data in pairs(rooms) do
+		for _, entry in ipairs(data.lights) do
+			applyLamp(entry, on)
+		end
+	end
+end
+
+local function setFrozen(frozen)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		if hum and inGame[plr] then
+			hum.WalkSpeed = frozen and 0 or (plr:GetAttribute("WalkSpeed") or 16)
+			hum.JumpPower = frozen and 0 or 50
+			hum.JumpHeight = frozen and 0 or 7.2
+		end
+	end
+end
+
+------------------------------------------------------------------ ROOM CONTENT
+local function buildCloset(model, o)
+	local side = math.random() < 0.5 and -1 or 1
+	local halfW = CONFIG.ROOM_W / 2
+	local zc = o.Z + math.random(-8, 8)
+	local depth, width, h = 5, 5, 9
+	local cx = side * (halfW - depth / 2)
+	local dark = Color3.fromRGB(30, 22, 18)
+
+	local closet = Instance.new("Model")
+	closet.Name = "Closet"
+	closet.Parent = model
+
+	part(closet, "Back", Vector3.new(0.5, h, width), CFrame.new(side * (halfW - 0.25), h / 2, zc), dark)
+	part(closet, "SideA", Vector3.new(depth, h, 0.5), CFrame.new(cx, h / 2, zc - width / 2 + 0.25), dark)
+	part(closet, "SideB", Vector3.new(depth, h, 0.5), CFrame.new(cx, h / 2, zc + width / 2 - 0.25), dark)
+	part(closet, "Top", Vector3.new(depth, 0.5, width), CFrame.new(cx, h + 0.25, zc), dark)
+
+	-- invisible trigger sitting in the closet opening
+	local trigger = part(closet, "Trigger", Vector3.new(0.4, 7, 3.5), CFrame.new(side * (halfW - depth), 3.5, zc), dark)
+	trigger.Transparency = 1
+	trigger.CanCollide = false
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Hide"
+	prompt.ObjectText = "Closet"
+	prompt.MaxActivationDistance = 8
+	prompt.HoldDuration = 0
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = trigger
+
+	local inside = Vector3.new(cx, 3.5, zc)
+	local outside = Vector3.new(side * (halfW - depth - 3), 3.5, zc)
+	local occupant = nil
+
+	prompt.Triggered:Connect(function(plr)
+		if chaseActive or chasePending then
+			return -- there is no hiding from the Gaze
+		end
+		local char = plr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if not hrp then
+			return
+		end
+
+		if occupant == plr and char:GetAttribute("Hiding") then
+			-- leave
+			char:SetAttribute("Hiding", nil)
+			hrp.Anchored = false
+			hrp.CFrame = CFrame.new(outside)
+			occupant = nil
+			prompt.ActionText = "Hide"
+		elseif occupant == nil or not occupant.Character or not occupant.Character:GetAttribute("Hiding") then
+			-- hide
+			occupant = plr
+			char:SetAttribute("Hiding", true)
+			hrp.CFrame = CFrame.lookAt(inside, inside + Vector3.new(-side, 0, 0))
+			hrp.Anchored = true
+			prompt.ActionText = "Leave"
+		end
+	end)
+end
+
+local function buildDecor(model, o)
+	for _ = 1, math.random(0, 3) do
+		local s = math.random(25, 45) / 10
+		local side = math.random() < 0.5 and -1 or 1
+		local x = side * math.random(7, 9)
+		local z = o.Z + math.random(-CONFIG.ROOM_L / 2 + 4, CONFIG.ROOM_L / 2 - 4)
+		part(
+			model,
+			"Crate",
+			Vector3.new(s, s, s),
+			CFrame.new(x, s / 2, z) * CFrame.Angles(0, math.rad(math.random(0, 90)), 0),
+			Color3.fromRGB(90, 65, 40),
+			Enum.Material.Wood
+		)
+	end
+end
+
+local function buildRoom(i)
+	if i < 0 or i > CONFIG.TOTAL_ROOMS - 1 then
+		return nil
+	end
+	if rooms[i] then
+		return rooms[i]
+	end
+
+	local W, L, H = CONFIG.ROOM_W, CONFIG.ROOM_L, CONFIG.ROOM_H
+	local DW, DH = CONFIG.DOOR_W, CONFIG.DOOR_H
+	local o = originOf(i)
+	local backZ = o.Z - L / 2 - 0.5
+	local isFinal = (i == CONFIG.TOTAL_ROOMS - 1)
+
+	local model = Instance.new("Model")
+	model.Name = "Room" .. i
+	local data = { model = model, lights = {}, origin = o, opened = false }
+
+	local wallCol = Color3.fromRGB(82, 38, 38)
+	local floorCol = Color3.fromRGB(38, 28, 24)
+	local trimCol = Color3.fromRGB(28, 20, 16)
+	local fabric = Enum.Material.Fabric
+
+	-- shell
+	part(model, "Floor", Vector3.new(W, 1, L), CFrame.new(o.X, -0.5, o.Z), floorCol, Enum.Material.WoodPlanks)
+	part(model, "Ceiling", Vector3.new(W, 1, L), CFrame.new(o.X, H + 0.5, o.Z), trimCol, Enum.Material.Wood)
+	part(model, "WallL", Vector3.new(1, H, L), CFrame.new(-W / 2 - 0.5, H / 2, o.Z), wallCol, fabric)
+	part(model, "WallR", Vector3.new(1, H, L), CFrame.new(W / 2 + 0.5, H / 2, o.Z), wallCol, fabric)
+
+	-- back wall with a door-shaped gap
+	local sideW = (W - DW) / 2
+	part(model, "BackL", Vector3.new(sideW, H, 1), CFrame.new(-(DW / 2 + sideW / 2), H / 2, backZ), wallCol, fabric)
+	part(model, "BackR", Vector3.new(sideW, H, 1), CFrame.new(DW / 2 + sideW / 2, H / 2, backZ), wallCol, fabric)
+	part(model, "Lintel", Vector3.new(DW, H - DH, 1), CFrame.new(0, DH + (H - DH) / 2, backZ), wallCol, fabric)
+
+	-- lobby extras
+	if i == 0 then
+		part(model, "Front", Vector3.new(W, H, 1), CFrame.new(0, H / 2, o.Z + L / 2 + 0.5), wallCol, fabric)
+
+		local sign = part(model, "Sign", Vector3.new(14, 3, 0.2), CFrame.new(0, 7, o.Z + L / 2 - 0.1), trimCol, Enum.Material.Wood)
+		local sg = Instance.new("SurfaceGui")
+		sg.Face = Enum.NormalId.Front
+		sg.LightInfluence = 0
+		sg.Parent = sign
+		local sl = Instance.new("TextLabel")
+		sl.Size = UDim2.fromScale(1, 1)
+		sl.BackgroundTransparency = 1
+		sl.Text = "HOTEL HOLLOW"
+		sl.TextScaled = true
+		sl.Font = Enum.Font.Antique
+		sl.TextColor3 = Color3.fromRGB(210, 170, 90)
+		sl.Parent = sg
+
+	end
+
+	-- the door
+	local door = part(model, "Door", Vector3.new(DW, DH, 0.8), CFrame.new(0, DH / 2, backZ), Color3.fromRGB(95, 62, 38), Enum.Material.Wood)
+	local knob = part(model, "Knob", Vector3.new(0.7, 0.7, 0.7), CFrame.new(DW / 2 - 0.7, DH / 2 - 0.5, backZ + 0.7), Color3.fromRGB(205, 165, 60), Enum.Material.Metal)
+	knob.Shape = Enum.PartType.Ball
+	knob.CanCollide = false
+	knob.Anchored = false -- welded to the door, so it swings with it
+	local knobWeld = Instance.new("WeldConstraint")
+	knobWeld.Part0 = door
+	knobWeld.Part1 = knob
+	knobWeld.Parent = knob
+	local sg = Instance.new("SurfaceGui")
+	sg.Face = Enum.NormalId.Back -- the +Z face, the side the player sees
+	sg.LightInfluence = 0
+	sg.Parent = door
+	local num = Instance.new("TextLabel")
+	num.Size = UDim2.fromScale(1, 0.2)
+	num.Position = UDim2.fromScale(0, 0.08)
+	num.BackgroundTransparency = 1
+	num.Text = isFinal and "EXIT" or string.format("%03d", i + 1)
+	num.TextScaled = true
+	num.Font = Enum.Font.Antique
+	num.TextColor3 = Color3.fromRGB(230, 200, 140)
+	num.Parent = sg
+
+	if isFinal then
+		-- blinding light waiting behind the exit door
+		local exitLight = part(model, "ExitLight", Vector3.new(DW, DH, 0.5), CFrame.new(0, DH / 2, backZ - 1), Color3.new(1, 1, 1), Enum.Material.Neon)
+		exitLight.CanCollide = false
+		local pl = Instance.new("PointLight")
+		pl.Range = 40
+		pl.Brightness = 4
+		pl.Parent = exitLight
+	end
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Open"
+	prompt.ObjectText = "Door"
+	prompt.MaxActivationDistance = 9
+	prompt.HoldDuration = 0
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = door
+	prompt.Triggered:Connect(function(plr)
+		openDoor(i, plr)
+	end)
+
+	data.door = door
+	data.prompt = prompt
+
+	-- ceiling lamps
+	for _, dz in ipairs({ -L / 4, L / 4 }) do
+		local lamp = part(model, "Lamp", Vector3.new(2, 0.4, 2), CFrame.new(o.X, H - 0.2, o.Z + dz), Color3.fromRGB(255, 214, 150), Enum.Material.Neon)
+		local light = Instance.new("PointLight")
+		light.Range = 24
+		light.Brightness = 1.2
+		light.Color = Color3.fromRGB(255, 200, 130)
+		light.Shadows = false
+		light.Parent = lamp
+		local entry = { light = light, lamp = lamp }
+		applyLamp(entry, lightsOn)
+		table.insert(data.lights, entry)
+	end
+
+	-- closet or clutter
+	local hasCloset = i >= 1 and i < CONFIG.TOTAL_ROOMS - 1 and (i <= 2 or math.random() < CONFIG.CLOSET_CHANCE)
+	if hasCloset then
+		buildCloset(model, o)
+	elseif i > 0 then
+		buildDecor(model, o)
+	end
+
+	model.Parent = World
+	rooms[i] = data
+	return data
+end
+
+------------------------------------------------------------------ ENTITY: RUSH
+local function runRush()
+	if rushActive or cutsceneActive or chaseActive or chasePending then
+		return
+	end
+	rushActive = true
+	lastRush = os.clock()
+	local myRun = runId
+
+	-- warning: lights flicker
+	Remote:FireAllClients("RushWarning")
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 do
+		setLights(math.random() > 0.5)
+		task.wait(math.random(5, 14) / 100)
+	end
+	if myRun ~= runId then
+		return
+	end
+	setLights(false)
+	Remote:FireAllClients("RushGo")
+
+	-- build the monster
+	local model = Instance.new("Model")
+	model.Name = "Rush"
+	local body = part(model, "Body", Vector3.new(7, 7, 7), CFrame.new(0, 4, 0), Color3.fromRGB(8, 8, 10), Enum.Material.SmoothPlastic)
+	body.Shape = Enum.PartType.Ball
+	body.CanCollide = false
+	for _, sx in ipairs({ -1.2, 1.2 }) do
+		local eye = part(model, "Eye", Vector3.new(0.9, 1.4, 0.4), CFrame.new(sx, 4.8, -3.3), Color3.new(1, 1, 1), Enum.Material.Neon)
+		eye.CanCollide = false
+	end
+	local glow = Instance.new("PointLight")
+	glow.Color = Color3.fromRGB(255, 40, 40)
+	glow.Range = 40
+	glow.Brightness = 4
+	glow.Parent = body
+	model.PrimaryPart = body
+	model.Parent = workspace
+
+	-- fly through every room, front to back
+	local z = originOf(math.max(0, currentRoom - 4)).Z + CONFIG.ROOM_L
+	local endZ = originOf(currentRoom + 2).Z - CONFIG.ROOM_L
+	while z > endZ and myRun == runId do
+		local dt = RunService.Heartbeat:Wait()
+		z -= CONFIG.RUSH_SPEED * Monsters.getSpeed() * dt
+		model:PivotTo(CFrame.new(0, 4, z))
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local char = plr.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 and not char:GetAttribute("Hiding") and math.abs(hrp.Position.Z - z) < 6 then
+				Remote:FireClient(plr, "Death", "rush")
+				hum.Health = 0
+			end
+		end
+	end
+
+	model:Destroy()
+	if myRun == runId then
+		rushActive = false
+		setLights(true)
+	end
+end
+
+------------------------------------------------------------------ CUTSCENES
+local function endCutscene()
+	if not cutsceneActive then
+		return
+	end
+	cutsceneActive = false
+	setFrozen(false)
+	setLights(true)
+end
+
+local function triggerWatcherCutscene(roomIdx)
+	cutscenesDone[roomIdx] = true
+	cutsceneActive = true
+	local myRun = runId
+
+	task.spawn(function()
+		task.wait(0.6)
+		while rushActive and myRun == runId do
+			task.wait(0.25)
+		end
+		if not cutsceneActive or myRun ~= runId then
+			return
+		end
+		local target = rooms[roomIdx]
+		if not target then
+			endCutscene()
+			return
+		end
+		setFrozen(true)
+		setLights(false)
+		Remote:FireAllClients("Cutscene", target.door.Position)
+
+		-- safety net in case a client never reports back
+		task.delay(45, function()
+			if myRun == runId then
+				endCutscene()
+			end
+		end)
+	end)
+end
+
+------------------------------------------------------------------ CHASE: THE GAZE
+-- Opening the door into CHASE_ROOM plays a reveal cutscene: a giant one-eyed thing rises out of the
+-- floor behind you while eyes open on the walls. Then every door in the corridor flies open and you
+-- have to RUN to the last door and open it. Closets don't work. Die and the chase restarts.
+
+local function pruneRooms()
+	for idx, d in pairs(rooms) do
+		if idx < currentRoom - 2 then
+			d.model:Destroy()
+			rooms[idx] = nil
+		end
+	end
+end
+
+-- A door swings open on its left hinge, like a normal door, away from you.
+local function swingDoor(door, t)
+	local startCF = door.CFrame
+	local hinge = startCF:PointToWorldSpace(Vector3.new(-CONFIG.DOOR_W / 2, 0, 0))
+	local angle = Instance.new("NumberValue")
+	angle.Changed:Connect(function(a)
+		if door.Parent then
+			door.CFrame = CFrame.new(hinge) * CFrame.Angles(0, a, 0) * CFrame.new(-hinge) * startCF
+		end
+	end)
+	local tween = TweenService:Create(angle, TweenInfo.new(t, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { Value = math.rad(100) })
+	tween.Completed:Connect(function()
+		angle:Destroy()
+		if door.Parent then
+			door.CanCollide = false -- it rests open against the wall, out of your way
+		end
+	end)
+	tween:Play()
+end
+
+-- A slow, creepy creak that you can hear from the other side of the room.
+-- Put a real sound in SoundConfig.DoorCreak; otherwise a built-in scrape is used.
+local function playCreak(door, t)
+	local function add(id, speedStart, speedEnd, volume)
+		local s = Instance.new("Sound")
+		s.SoundId = id
+		s.Volume = volume
+		s.PlaybackSpeed = speedStart
+		s.RollOffMode = Enum.RollOffMode.InverseTapered
+		s.RollOffMinDistance = 8
+		s.RollOffMaxDistance = 80
+		s.Parent = door
+		s:Play()
+		TweenService:Create(s, TweenInfo.new(t), { PlaybackSpeed = speedEnd }):Play()
+		Debris:AddItem(s, t + 4)
+	end
+	local id = SoundCfg.DoorCreak
+	if type(id) == "string" and id ~= "" then
+		add(id, 1, 1, 1)
+	else
+		add("rbxasset://sounds/swordslash.wav", 0.32, 0.5, 1)
+		add("rbxasset://sounds/clickfast.wav", 0.3, 0.45, 0.7)
+	end
+end
+
+local function forceOpen(i)
+	local d = rooms[i]
+	if not d or d.opened then
+		return
+	end
+	d.opened = true
+	d.prompt.Enabled = false
+	swingDoor(d.door, 0.5)
+end
+
+local function buildGaze()
+	local black = Color3.fromRGB(4, 4, 6)
+	local m = Instance.new("Model")
+	m.Name = "Gaze"
+
+	local function p(name, size, cf, color, material, shape)
+		local x = part(m, name, size, cf, color, material or Enum.Material.SmoothPlastic)
+		x.CanCollide = false
+		x.CanQuery = false
+		x.CanTouch = false
+		if shape then
+			x.Shape = shape
+		end
+		return x
+	end
+
+	local root = p("Root", Vector3.one, CFrame.new(0, 0, 0), black)
+	root.Transparency = 1
+	m.PrimaryPart = root
+
+	p("LegL", Vector3.new(1.2, 4, 1.2), CFrame.new(-0.9, 2, 0), black)
+	p("LegR", Vector3.new(1.2, 4, 1.2), CFrame.new(0.9, 2, 0), black)
+	p("Torso", Vector3.new(3.8, 4.6, 2), CFrame.new(0, 6.3, 0), black)
+	p("ArmL", Vector3.new(0.9, 8, 0.9), CFrame.new(-2.5, 5.5, 0), black)
+	p("ArmR", Vector3.new(0.9, 8, 0.9), CFrame.new(2.5, 5.5, 0), black)
+	p("Head", Vector3.new(3, 3, 3), CFrame.new(0, 9.6, 0), black, nil, Enum.PartType.Ball)
+	local eye = p("Eye", Vector3.new(2, 2, 2), CFrame.new(0, 9.7, -1.2), Color3.new(1, 1, 1), Enum.Material.Neon, Enum.PartType.Ball)
+	p("Pupil", Vector3.new(0.9, 0.9, 0.9), CFrame.new(0, 9.7, -2.1), black, nil, Enum.PartType.Ball)
+
+	local glow = Instance.new("PointLight")
+	glow.Color = Color3.fromRGB(255, 70, 70)
+	glow.Range = 24
+	glow.Brightness = 2
+	glow.Parent = eye
+
+	return m
+end
+
+-- eyes that open on the walls of the chase corridor
+local function placeEyes(startIdx, endIdx)
+	for _, e in ipairs(chaseEyes) do
+		if e.ball.Parent then
+			e.ball:Destroy()
+		end
+		if e.pupil.Parent then
+			e.pupil:Destroy()
+		end
+	end
+	chaseEyes = {}
+
+	for idx = startIdx, endIdx do
+		local d = rooms[idx]
+		if d then
+			for _ = 1, 4 do
+				local side = math.random() < 0.5 and -1 or 1
+				local pos = Vector3.new(side * (CONFIG.ROOM_W / 2 - 0.9), math.random(30, 90) / 10, d.origin.Z + math.random(-13, 13))
+
+				local ball = part(d.model, "GazeEye", Vector3.new(3.2, 3.2, 3.2), CFrame.new(pos), Color3.fromRGB(235, 235, 235), Enum.Material.SmoothPlastic)
+				ball.Shape = Enum.PartType.Ball
+				ball.CanCollide = false
+				ball.Transparency = 1
+
+				local pupil = part(d.model, "GazePupil", Vector3.new(1.4, 1.4, 1.4), CFrame.new(pos), Color3.fromRGB(5, 5, 5), Enum.Material.SmoothPlastic)
+				pupil.Shape = Enum.PartType.Ball
+				pupil.CanCollide = false
+				pupil.Transparency = 1
+
+				table.insert(chaseEyes, { ball = ball, pupil = pupil, pos = pos })
+			end
+		end
+	end
+end
+
+local function fadeEyes(alpha, t)
+	for _, e in ipairs(chaseEyes) do
+		if e.ball.Parent then
+			TweenService:Create(e.ball, TweenInfo.new(t), { Transparency = alpha }):Play()
+			TweenService:Create(e.pupil, TweenInfo.new(t), { Transparency = alpha }):Play()
+		end
+	end
+end
+
+-- every pupil follows you
+local function trackEyes(target)
+	for _, e in ipairs(chaseEyes) do
+		if e.ball.Parent and e.pupil.Parent then
+			local dir = target - e.pos
+			if dir.Magnitude > 0.1 then
+				e.pupil.Position = e.pos + dir.Unit * 1.1
+			end
+		end
+	end
+end
+
+local function firstAlivePos()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		if hrp and inGame[plr] then
+			return hrp.Position
+		end
+	end
+	return nil
+end
+
+local function endChase(success)
+	if not chaseActive and not chasePending then
+		return
+	end
+	chaseActive = false
+	chasePending = false
+	cutsceneActive = false
+	setFrozen(false)
+	setLights(true)
+	fadeEyes(1, 1.5)
+
+	local model = chaseModel
+	chaseModel = nil
+	if model then
+		if success then
+			-- it sinks back into the floor
+			task.spawn(function()
+				local t0 = os.clock()
+				local pos = model:GetPivot().Position
+				while os.clock() - t0 < 1.2 and model.Parent do
+					local a = (os.clock() - t0) / 1.2
+					model:PivotTo(CFrame.new(pos - Vector3.new(0, 12 * a, 0)))
+					RunService.Heartbeat:Wait()
+				end
+				model:Destroy()
+			end)
+		else
+			model:Destroy()
+		end
+	end
+
+	if success then
+		chaseDone = true
+	end
+	Remote:FireAllClients("ChaseEnd", success)
+end
+
+startChaseLoop = function()
+	if not chasePending or not chaseModel then
+		return
+	end
+	chasePending = false
+	chaseActive = true
+	cutsceneActive = false
+	setFrozen(false)
+
+	local myRun = runId
+	local model = chaseModel
+	local endDoor = CONFIG.CHASE_ROOM + CONFIG.CHASE_LEN - 1
+
+	-- every door in the corridor slams open, except the last one: that one is yours to open
+	for idx = CONFIG.CHASE_ROOM, endDoor - 1 do
+		forceOpen(idx)
+	end
+
+	local z = model:GetPivot().Position.Z
+	local stopZ = originOf(endDoor).Z - CONFIG.ROOM_L / 2 + 4 -- it can't pass the last door
+	local t0 = os.clock()
+	local lastFlick = 0
+
+	task.spawn(function()
+		while chaseActive and myRun == runId and model.Parent do
+			local dt = RunService.Heartbeat:Wait()
+			local el = os.clock() - t0
+
+			local ramp = math.clamp(el / 12, 0, 1)
+			local speed = (CONFIG.GAZE_SPEED_START + (CONFIG.GAZE_SPEED_END - CONFIG.GAZE_SPEED_START) * ramp) * Monsters.getSpeed()
+			z = math.max(stopZ, z - speed * dt)
+			model:PivotTo(CFrame.new(0, math.abs(math.sin(el * 7)) * 0.7, z) * CFrame.Angles(0, 0, math.sin(el * 7) * 0.05))
+
+			-- strobing lights
+			if os.clock() - lastFlick > 0.12 then
+				lastFlick = os.clock()
+				setLights(math.random() > 0.35)
+			end
+
+			local target = firstAlivePos()
+			if target then
+				trackEyes(target)
+			end
+
+			local caught = false
+			for _, plr in ipairs(Players:GetPlayers()) do
+				local char = plr.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if hrp and hum and hum.Health > 0 and math.abs(hrp.Position.Z - z) < 5 then
+					Remote:FireClient(plr, "Death", "gaze")
+					hum.Health = 0
+					caught = true
+				end
+			end
+
+			if caught then
+				endChase(false)
+				-- try again once everyone has respawned
+				task.delay(6, function()
+					if myRun == runId and not chaseDone then
+						triggerChase(true)
+					end
+				end)
+				return
+			end
+		end
+	end)
+end
+
+triggerChase = function(isRetry)
+	if chasePending or chaseActive then
+		return
+	end
+	chasePending = true
+	cutsceneActive = true
+	local myRun = runId
+	local startIdx = CONFIG.CHASE_ROOM
+	local endDoor = CONFIG.CHASE_ROOM + CONFIG.CHASE_LEN - 1
+
+	task.spawn(function()
+		task.wait(isRetry and 0.2 or 0.8)
+		while rushActive and myRun == runId do
+			task.wait(0.25)
+		end
+		if not chasePending or myRun ~= runId then
+			return
+		end
+
+		for idx = startIdx, endDoor + 1 do
+			buildRoom(idx)
+		end
+		placeEyes(startIdx, endDoor)
+
+		local startZ = originOf(startIdx).Z + CONFIG.ROOM_L / 2 + 62
+		local model = buildGaze()
+		model:PivotTo(CFrame.new(0, -12, startZ))
+		model.Parent = workspace
+		chaseModel = model
+
+		setFrozen(true)
+		setLights(false)
+		if isRetry then
+			Remote:FireAllClients("ChaseRetry")
+		else
+			Remote:FireAllClients("ChaseIntro", Vector3.new(0, 6, startZ))
+		end
+
+		-- it rises out of the floor, the eyes open
+		fadeEyes(0, 3)
+		local t0 = os.clock()
+		while os.clock() - t0 < 3.5 and myRun == runId and model.Parent do
+			local a = math.clamp((os.clock() - t0) / 3.5, 0, 1)
+			model:PivotTo(CFrame.new(0, -12 * (1 - a), startZ))
+			RunService.Heartbeat:Wait()
+		end
+		if myRun ~= runId or not model.Parent then
+			return
+		end
+		model:PivotTo(CFrame.new(0, 0, startZ))
+
+		if isRetry then
+			startChaseLoop()
+		else
+			-- wait for the client cutscene to finish (fallback after 20 seconds)
+			local waited = 0
+			while chasePending and waited < 20 and myRun == runId do
+				task.wait(0.25)
+				waited += 0.25
+			end
+			if chasePending and myRun == runId then
+				startChaseLoop()
+			end
+		end
+	end)
+end
+
+Remote.OnServerEvent:Connect(function(plr, action, value)
+	if action == "CutsceneDone" then
+		endCutscene()
+	elseif action == "ChaseGo" then
+		startChaseLoop()
+	elseif action == "WeeperSeen" or action == "ScreecherHit" then
+		Monsters.report(plr, action, value)
+	end
+end)
+
+------------------------------------------------------------------ RESET
+local function resetGame(toHub)
+	runId += 1
+	Monsters.clearAll()
+	for _, d in pairs(rooms) do
+		d.model:Destroy()
+	end
+	rooms = {}
+	currentRoom = 0
+	cutscenesDone = {}
+	chasesDone = {}
+	Monsters.setDifficulty(1)
+	cutsceneActive = false
+	rushActive = false
+	chasePending = false
+	chaseActive = false
+	chaseStarted = false
+	chaseDone = false
+	chaseEyes = {}
+	if chaseModel then
+		chaseModel:Destroy()
+		chaseModel = nil
+	end
+	lightsOn = true
+	for plr in pairs(checkpoint) do
+		checkpoint[plr] = 0
+	end
+	buildRoom(0)
+	buildRoom(1)
+
+	-- resetGame(false) only rebuilds the hotel; anything else also sends everyone back to the lobby hub
+	if toHub ~= false then
+		for plr in pairs(inGame) do
+			inGame[plr] = nil
+		end
+		gameRunning = false
+		for _, plr in ipairs(Players:GetPlayers()) do
+			plr:LoadCharacter()
+		end
+		Remote:FireAllClients("Reset")
+	end
+end
+
+local function startEnding()
+	cutsceneActive = true
+	setFrozen(true)
+	Remote:FireAllClients("Ending")
+	task.delay(20, resetGame)
+end
+
+------------------------------------------------------------------ DOORS
+openDoor = function(i, plr)
+	local data = rooms[i]
+	if not data or data.opened or cutsceneActive then
+		return
+	end
+	data.opened = true
+	data.prompt.Enabled = false
+
+	swingDoor(data.door, 2.2)
+	playCreak(data.door, 2.2)
+
+	if data.mimic then
+		Monsters.mimicTriggered(i, plr) -- it was a fake door!
+	end
+
+	if i == CONFIG.TOTAL_ROOMS - 1 then
+		startEnding()
+		return
+	end
+
+	-- opening the last door of the chase corridor = you made it
+	if chaseActive and i == CONFIG.CHASE_ROOM + CONFIG.CHASE_LEN - 1 then
+		endChase(true)
+	end
+
+	local nextIdx = i + 1
+	currentRoom = math.max(currentRoom, nextIdx)
+	-- every door you open makes every monster a little faster
+	Monsters.setDifficulty(1 + math.max(0, currentRoom - 1) * CONFIG.DIFFICULTY_PER_ROOM)
+	buildRoom(nextIdx + 1)
+	pruneRooms()
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		checkpoint[p] = math.max(checkpoint[p] or 0, nextIdx)
+	end
+	Remote:FireAllClients("Room", nextIdx)
+
+	if CONFIG.CUTSCENE_ROOMS[nextIdx] and not cutscenesDone[nextIdx] then
+		triggerWatcherCutscene(nextIdx)
+	elseif CONFIG.CHASES[nextIdx] and not chasesDone[nextIdx] then
+		chasesDone[nextIdx] = true
+		chaseStarted = true
+		CONFIG.CHASE_ROOM = nextIdx
+		CONFIG.CHASE_LEN = CONFIG.CHASES[nextIdx]
+		triggerChase(false)
+	elseif
+		nextIdx >= CONFIG.RUSH_MIN_ROOM
+		and nextIdx < CONFIG.TOTAL_ROOMS - 1
+		and not rushActive
+		and not cutsceneActive
+		and not chaseActive
+		and not chasePending
+		and os.clock() - lastRush > math.max(10, CONFIG.RUSH_COOLDOWN - nextIdx * 0.3)
+		and math.random() < math.min(0.85, CONFIG.RUSH_CHANCE + nextIdx * 0.008)
+	then
+		task.delay(math.random(3, 7), runRush)
+	elseif
+		nextIdx >= CONFIG.MONSTER_MIN_ROOM
+		and nextIdx < CONFIG.TOTAL_ROOMS - 1
+		and not rushActive
+		and not cutsceneActive
+		and not chaseActive
+		and not chasePending
+		and os.clock() - lastMonster > math.max(6, CONFIG.MONSTER_COOLDOWN - nextIdx * 0.3)
+		and math.random() < math.min(0.9, CONFIG.MONSTER_CHANCE + nextIdx * 0.01)
+	then
+		lastMonster = os.clock()
+		-- deeper in the hotel, more monsters arrive at once (1 up to 3)
+		for n = 1, math.min(3, 1 + nextIdx // 30) do
+			local which = Monsters.randomName()
+			task.delay(math.random(2, 6) + (n - 1) * 3, function()
+				if not (rushActive or cutsceneActive or chaseActive or chasePending) then
+					Monsters.spawn(which, { target = plr })
+				end
+			end)
+		end
+	end
+end
+
+------------------------------------------------------------------ PLAYERS
+local function onCharacter(plr, char)
+	-- small headlamp so you can see in the dark
+	local head = char:WaitForChild("Head", 5)
+	if head then
+		local lamp = Instance.new("PointLight")
+		lamp.Name = "Headlamp"
+		lamp.Range = 14
+		lamp.Brightness = 0.7
+		lamp.Color = Color3.fromRGB(255, 235, 200)
+		lamp.Parent = head
+	end
+
+	local hum = char:WaitForChild("Humanoid", 5)
+	if hum then
+		if cutsceneActive and inGame[plr] then
+			hum.WalkSpeed = 0
+		else
+			hum.WalkSpeed = plr:GetAttribute("WalkSpeed") or 16
+		end
+	end
+
+	-- respawn at your checkpoint room
+	if inGame[plr] then
+		local idx = checkpoint[plr] or 0
+		local hrp = char:WaitForChild("HumanoidRootPart", 5)
+		if hrp then
+			buildRoom(idx)
+			task.wait(0.1)
+			char:PivotTo(CFrame.new(originOf(idx) + Vector3.new(0, 4, CONFIG.ROOM_L / 4)))
+		end
+	end
+end
+
+local function onPlayer(plr)
+	checkpoint[plr] = 0
+	plr.CharacterAdded:Connect(function(char)
+		onCharacter(plr, char)
+	end)
+	if plr.Character then
+		task.spawn(onCharacter, plr, plr.Character)
+	end
+end
+
+Players.PlayerAdded:Connect(onPlayer)
+Players.PlayerRemoving:Connect(function(plr)
+	checkpoint[plr] = nil
+	local wasIn = inGame[plr]
+	inGame[plr] = nil
+	-- if everyone in the run has left, send whoever is still here back to the lobby
+	if wasIn and gameRunning and next(inGame) == nil then
+		task.defer(resetGame)
+	end
+end)
+
+------------------------------------------------------------------ LOBBY HUB: 10 ELEVATORS
+-- Players spawn in a hub far away from the hotel. Ten elevators line its walls (5 left, 5 right),
+-- each with a capacity sign like "0/3". Walk into one: a countdown starts (shorter once it is full),
+-- then the doors close and that group rides down into the hotel.
+-- Only ONE run can happen per server at a time; the other elevators lock until it ends.
+
+local function label(parent, size, pos, text, color)
+	local t = Instance.new("TextLabel")
+	t.Size = size
+	t.Position = pos
+	t.BackgroundTransparency = 1
+	t.Text = text
+	t.TextScaled = true
+	t.TextWrapped = true
+	t.Font = Enum.Font.GothamBold
+	t.TextColor3 = color
+	t.Parent = parent
+	return t
+end
+
+-- where the n-th player of a group stands inside the hotel's arrival elevator
+local function hotelSpawnPoint(n)
+	local col = (n - 1) % 5
+	local row = math.floor((n - 1) / 5)
+	return originOf(0) + Vector3.new((col - 2) * 1.4, 4, 8 + row * 2)
+end
+
+-- start a run for a group of players: fresh hotel, then drop them in
+local function beginGame(group)
+	resetGame(false) -- rebuild the hotel without respawning anybody
+	gameRunning = true
+
+	local n = 0
+	for _, plr in ipairs(group) do
+		local char = plr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if char and hum and hum.Health > 0 and plr.Parent == Players then
+			n += 1
+			inGame[plr] = true
+			checkpoint[plr] = 0
+			char:PivotTo(CFrame.new(hotelSpawnPoint(n)))
+			Remote:FireClient(plr, "GameStart")
+		end
+	end
+
+	if n == 0 then
+		resetGame() -- everybody left or died on the way: back to the lobby
+	end
+end
+
+local hub = { elevators = {} }
+
+local function buildElevator(parent, index, cap, base)
+	local em = Instance.new("Model")
+	em.Name = "Elevator" .. index
+	em.Parent = parent
+
+	local function rel(x, y, z)
+		return base * CFrame.new(x, y, z)
+	end
+	local metal = Enum.Material.Metal
+	local steel = Color3.fromRGB(70, 66, 62)
+
+	-- the cabin: 9 wide, 8 deep, 12 tall. Local -Z is the open front (it faces the middle of the hub)
+	part(em, "Floor", Vector3.new(9, 1, 8), rel(0, -0.45, 0), Color3.fromRGB(48, 44, 42), metal)
+	part(em, "Ceiling", Vector3.new(9, 0.5, 8), rel(0, 12.25, 0), steel, metal)
+	part(em, "Back", Vector3.new(9, 12, 0.5), rel(0, 6, 4.25), steel, metal)
+	part(em, "SideL", Vector3.new(0.5, 12, 8), rel(-4.75, 6, 0), steel, metal)
+	part(em, "SideR", Vector3.new(0.5, 12, 8), rel(4.75, 6, 0), steel, metal)
+	part(em, "FrontL", Vector3.new(2, 9, 0.5), rel(-3.5, 4.5, -4.25), steel, metal)
+	part(em, "FrontR", Vector3.new(2, 9, 0.5), rel(3.5, 4.5, -4.25), steel, metal)
+	local lintel = part(em, "Lintel", Vector3.new(9, 3, 0.5), rel(0, 10.5, -4.25), Color3.fromRGB(30, 26, 24), metal)
+
+	-- sliding doors (they slide in front of the fixed front panels)
+	local e = { index = index, cap = cap, base = base, members = {}, launching = false, doorsOpen = true }
+	e.closedL = rel(-1.25, 4.5, -4.55)
+	e.closedR = rel(1.25, 4.5, -4.55)
+	e.openL = rel(-3.5, 4.5, -4.55)
+	e.openR = rel(3.5, 4.5, -4.55)
+	e.doorL = part(em, "DoorL", Vector3.new(2.5, 9, 0.3), e.openL, Color3.fromRGB(110, 104, 98), metal)
+	e.doorR = part(em, "DoorR", Vector3.new(2.5, 9, 0.3), e.openR, Color3.fromRGB(110, 104, 98), metal)
+
+	-- inside light
+	local lamp = part(em, "Lamp", Vector3.new(3, 0.3, 3), rel(0, 11.9, 0), Color3.fromRGB(255, 225, 170), Enum.Material.Neon)
+	lamp.CanCollide = false
+	local pl = Instance.new("PointLight")
+	pl.Range = 18
+	pl.Brightness = 1.2
+	pl.Color = Color3.fromRGB(255, 215, 160)
+	pl.Shadows = false
+	pl.Parent = lamp
+
+	-- the sign above the doors: status on top, "players/capacity" underneath
+	local gui = Instance.new("SurfaceGui")
+	gui.Face = Enum.NormalId.Front
+	gui.LightInfluence = 0
+	gui.Parent = lintel
+	e.status = label(gui, UDim2.fromScale(1, 0.38), UDim2.fromScale(0, 0), "WAITING FOR PLAYERS", Color3.fromRGB(230, 200, 140))
+	e.count = label(gui, UDim2.fromScale(1, 0.62), UDim2.fromScale(0, 0.38), "0/" .. cap, Color3.new(1, 1, 1))
+
+	return e
+end
+
+local function buildHub()
+	local c = CONFIG.HUB_CENTER
+	local W, L, H = 100, 80, 22
+	local wall = Color3.fromRGB(60, 34, 36)
+	local trim = Color3.fromRGB(28, 20, 16)
+
+	local model = Instance.new("Model")
+	model.Name = "Hub"
+
+	part(model, "Floor", Vector3.new(W, 1, L), CFrame.new(c.X, -0.5, c.Z), Color3.fromRGB(44, 34, 30), Enum.Material.WoodPlanks)
+	part(model, "Ceiling", Vector3.new(W, 0.5, L), CFrame.new(c.X, H + 0.25, c.Z), trim, Enum.Material.Wood)
+	part(model, "WallL", Vector3.new(1, H, L + 2), CFrame.new(c.X - W / 2 - 0.5, H / 2, c.Z), wall, Enum.Material.Fabric)
+	part(model, "WallR", Vector3.new(1, H, L + 2), CFrame.new(c.X + W / 2 + 0.5, H / 2, c.Z), wall, Enum.Material.Fabric)
+	part(model, "WallNear", Vector3.new(W + 2, H, 1), CFrame.new(c.X, H / 2, c.Z + L / 2 + 0.5), wall, Enum.Material.Fabric)
+	part(model, "WallFar", Vector3.new(W + 2, H, 1), CFrame.new(c.X, H / 2, c.Z - L / 2 - 0.5), wall, Enum.Material.Fabric)
+
+	-- big signs on the two end walls
+	local function sign(cf, face, w, h, text, color)
+		local p = part(model, "Sign", Vector3.new(w, h, 0.3), cf, trim, Enum.Material.Wood)
+		local g = Instance.new("SurfaceGui")
+		g.Face = face
+		g.LightInfluence = 0
+		g.Parent = p
+		label(g, UDim2.fromScale(1, 1), UDim2.new(), text, color)
+	end
+	sign(CFrame.new(c.X, 13, c.Z - L / 2 + 0.2), Enum.NormalId.Back, 44, 9, "HOTEL HOLLOW", Color3.fromRGB(215, 175, 95))
+	sign(CFrame.new(c.X, 13, c.Z + L / 2 - 0.2), Enum.NormalId.Front, 44, 9, "PICK AN ELEVATOR", Color3.fromRGB(215, 175, 95))
+
+	-- ceiling lamps (these are separate from the hotel's lamps, so Rush never turns them off)
+	for _, x in ipairs({ -30, 0, 30 }) do
+		for _, z in ipairs({ -18, 18 }) do
+			local lamp = part(model, "HubLamp", Vector3.new(4, 0.4, 4), CFrame.new(c.X + x, H - 0.2, c.Z + z), Color3.fromRGB(255, 214, 150), Enum.Material.Neon)
+			lamp.CanCollide = false
+			local light = Instance.new("PointLight")
+			light.Range = 50
+			light.Brightness = 1.4
+			light.Color = Color3.fromRGB(255, 200, 130)
+			light.Shadows = false
+			light.Parent = lamp
+		end
+	end
+
+	-- where players spawn: the middle of the hub
+	local sp = Instance.new("SpawnLocation")
+	sp.Name = "HubSpawn"
+	sp.Anchored = true
+	sp.Neutral = true
+	sp.Duration = 0
+	sp.Size = Vector3.new(16, 0.2, 16)
+	sp.CFrame = CFrame.new(c.X, 0.1, c.Z)
+	sp.Transparency = 1
+	sp.CanCollide = false
+	sp.Parent = model
+
+	-- 5 elevators on the left wall, 5 on the right wall, all facing the middle
+	local zs = { -26, -13, 0, 13, 26 }
+	for i = 1, 10 do
+		local left = i <= 5
+		local slot = left and i or (i - 5)
+		local pos = Vector3.new(c.X + (left and (-W / 2 + 4.5) or (W / 2 - 4.5)), 0, c.Z + zs[slot])
+		local faceDir = left and Vector3.new(1, 0, 0) or Vector3.new(-1, 0, 0)
+		local base = CFrame.lookAt(pos, pos + faceDir)
+		hub.elevators[i] = buildElevator(model, i, CONFIG.ELEVATOR_CAPACITIES[i] or 1, base)
+	end
+
+	model.Parent = workspace
+end
+
+local function setDoors(e, open)
+	if e.doorsOpen == open then
+		return
+	end
+	e.doorsOpen = open
+	local info = TweenInfo.new(0.8, Enum.EasingStyle.Quad)
+	TweenService:Create(e.doorL, info, { CFrame = open and e.openL or e.closedL }):Play()
+	TweenService:Create(e.doorR, info, { CFrame = open and e.openR or e.closedR }):Play()
+end
+
+local function insideCabin(e, worldPos)
+	local lp = e.base:PointToObjectSpace(worldPos)
+	return math.abs(lp.X) < 4.4 and math.abs(lp.Z) < 3.9 and lp.Y > -1 and lp.Y < 9
+end
+
+local function pushOut(e, plr, msg)
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		hrp.CFrame = e.base * CFrame.new(0, 3, -9) -- just outside the doors
+	end
+	if msg then
+		Remote:FireClient(plr, "HubMessage", msg)
+	end
+end
+
+local function launch(e)
+	if e.launching or gameRunning then
+		return
+	end
+	local group = {}
+	for _, plr in ipairs(e.members) do
+		if plr.Parent == Players then
+			table.insert(group, plr)
+		end
+	end
+	if #group == 0 then
+		return
+	end
+
+	e.launching = true
+	gameRunning = true -- locks every other elevator
+	setDoors(e, false)
+	e.status.Text = "DESCENDING..."
+	e.status.TextColor3 = Color3.fromRGB(230, 200, 140)
+	for _, plr in ipairs(group) do
+		Remote:FireClient(plr, "HubDepart")
+	end
+
+	task.delay(5, function()
+		beginGame(group)
+		e.members = {}
+		e.deadline = nil
+		e.launching = false
+	end)
+end
+
+local function updateElevator(e)
+	if e.launching then
+		return
+	end
+
+	-- a run is already going: this elevator is locked and anyone waiting in it is sent back out
+	if gameRunning then
+		for i = #e.members, 1, -1 do
+			pushOut(e, e.members[i], "A run is already in progress.")
+		end
+		e.members = {}
+		e.deadline = nil
+		setDoors(e, false)
+		e.status.Text = "IN PROGRESS"
+		e.status.TextColor3 = Color3.fromRGB(200, 80, 80)
+		e.count.Text = "LOCKED"
+		e.count.TextColor3 = Color3.fromRGB(200, 80, 80)
+		return
+	end
+
+	-- who is standing inside right now?
+	local present = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hrp and hum and hum.Health > 0 and not inGame[plr] and insideCabin(e, hrp.Position) then
+			present[plr] = true
+		end
+	end
+
+	-- drop people who stepped out, then add newcomers (up to the capacity)
+	local changed = false
+	for i = #e.members, 1, -1 do
+		if not present[e.members[i]] then
+			table.remove(e.members, i)
+			changed = true
+		end
+	end
+	local isMember = {}
+	for _, m in ipairs(e.members) do
+		isMember[m] = true
+	end
+	for plr in pairs(present) do
+		if not isMember[plr] then
+			if #e.members >= e.cap then
+				pushOut(e, plr, "That elevator is full (" .. e.cap .. " max).")
+			else
+				table.insert(e.members, plr)
+				changed = true
+			end
+		end
+	end
+
+	local n = #e.members
+	local full = n >= e.cap
+	local now = os.clock()
+
+	-- countdown: starts when someone steps in, restarts when the group changes, shorter when full
+	if n == 0 then
+		e.deadline = nil
+	else
+		local secs = full and CONFIG.ELEVATOR_FULL_COUNTDOWN or CONFIG.ELEVATOR_COUNTDOWN
+		if changed or not e.deadline then
+			e.deadline = now + secs
+		elseif full then
+			e.deadline = math.min(e.deadline, now + CONFIG.ELEVATOR_FULL_COUNTDOWN)
+		end
+	end
+
+	setDoors(e, not full) -- doors stay open while there is room
+
+	e.count.Text = n .. "/" .. e.cap
+	if n == 0 then
+		e.status.Text = "WAITING FOR PLAYERS"
+		e.status.TextColor3 = Color3.fromRGB(230, 200, 140)
+		e.count.TextColor3 = Color3.new(1, 1, 1)
+	else
+		local left = math.max(0, math.ceil(e.deadline - now))
+		e.status.Text = (full and "FULL - " or "") .. "STARTING IN " .. left
+		e.status.TextColor3 = full and Color3.fromRGB(255, 120, 90) or Color3.fromRGB(150, 230, 150)
+		e.count.TextColor3 = full and Color3.fromRGB(255, 90, 90) or Color3.fromRGB(150, 230, 150)
+		if now >= e.deadline then
+			launch(e)
+		end
+	end
+end
+
+local function startHubLoop()
+	task.spawn(function()
+		while true do
+			task.wait(0.2)
+			for _, e in ipairs(hub.elevators) do
+				local ok, err = pcall(updateElevator, e)
+				if not ok then
+					warn("[Hub] elevator update error: " .. tostring(err))
+				end
+			end
+		end
+	end)
+end
+
+------------------------------------------------------------------ MONSTER SYSTEM HOOKUP
+local function killPlayer(plr, cause)
+	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		Remote:FireClient(plr, "Death", cause)
+		hum.Health = 0
+	end
+end
+
+local function damagePlayer(plr, amount, cause)
+	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		hum:TakeDamage(amount)
+		if hum.Health <= 0 then
+			Remote:FireClient(plr, "Death", cause)
+		end
+	end
+end
+
+Monsters.init({
+	Remote = Remote,
+	CONFIG = CONFIG,
+	getRooms = function()
+		return rooms
+	end,
+	busy = function()
+		return cutsceneActive or chaseActive or chasePending
+	end,
+	kill = killPlayer,
+	damage = damagePlayer,
+	isInGame = function(plr)
+		return inGame[plr] == true
+	end,
+
+	-- admin-spawned Rush
+	spawnRush = function()
+		if not gameRunning then
+			return false, "No run in progress. Take an elevator first."
+		end
+		if rushActive or cutsceneActive or chaseActive or chasePending then
+			return false, "Busy: Rush, a cutscene or a chase is already running."
+		end
+		task.spawn(runRush)
+		return true, "Rush incoming. Hide when the lights flicker!"
+	end,
+
+	-- admin-spawned Gaze chase starting at the room you're in
+	spawnGaze = function()
+		if not gameRunning then
+			return false, "No run in progress. Take an elevator first."
+		end
+		if chaseActive or chasePending or cutsceneActive then
+			return false, "Busy: a cutscene or chase is already running."
+		end
+		if currentRoom < 3 then
+			return false, "Get to room 3 or further first."
+		end
+		if currentRoom + CONFIG.CHASE_LEN + 1 > CONFIG.TOTAL_ROOMS - 1 then
+			return false, "Too close to the exit for a chase."
+		end
+		CONFIG.CHASE_ROOM = currentRoom
+		chaseStarted = true
+		chaseDone = false
+		triggerChase(false)
+		return true, "The Gaze is rising behind you..."
+	end,
+
+	stopChase = function()
+		if chaseActive or chasePending then
+			endChase(false)
+		end
+	end,
+})
+
+------------------------------------------------------------------ START
+buildRoom(0)
+buildRoom(1)
+buildHub()
+startHubLoop()
+for _, plr in ipairs(Players:GetPlayers()) do
+	onPlayer(plr)
+end
